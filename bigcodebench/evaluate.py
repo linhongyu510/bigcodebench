@@ -41,13 +41,20 @@ Result = Tuple[str, List[bool]]
 
 def get_groundtruth(n_workers, problems, hashcode, check_gt_only, max_as_limit, max_data_limit, max_stack_limit, min_time_limit):
     cache_file = os.path.join(CACHE_DIR, f"{hashcode}.pkl")
+    expected_time = {}
     if os.path.exists(cache_file):
-        if check_gt_only:
-            os.remove(cache_file)
-        else:
-            print(f"Load from ground-truth from {cache_file}")
-            with open(cache_file, "rb") as f:
-                return pickle.load(f)
+        print(f"Load from ground-truth from {cache_file}")
+        with open(cache_file, "rb") as f:
+            expected_time = pickle.load(f)
+
+    # The dataset hash is shared by all task selections. A cached None means
+    # the ground truth failed, which is different from an untested task.
+    pending = [
+        problem for task_id, problem in problems.items()
+        if check_gt_only or task_id not in expected_time
+    ]
+    if not pending:
+        return {task_id: expected_time[task_id] for task_id in problems}
 
     os.makedirs(CACHE_DIR, exist_ok=True)
     print("\nAsserting the groundtruth...")
@@ -56,9 +63,7 @@ def get_groundtruth(n_workers, problems, hashcode, check_gt_only, max_as_limit, 
     with ProcessPoolExecutor(max_workers=n_workers) as executor:
         futures = []
         n_samples = 0
-        expected_time = dict()
-        
-        for problem in problems.values():
+        for problem in pending:
             args = (
                 problem["complete_prompt"] + "\n" + problem["canonical_solution"],
                 problem["test"],
@@ -78,11 +83,11 @@ def get_groundtruth(n_workers, problems, hashcode, check_gt_only, max_as_limit, 
     
     print(f"Expected outputs computed in {time.time() - tbegin:.2f}s")
     
-    if any(expected_time.values()):
+    if any(expected_time.values()) or os.path.exists(cache_file):
         with open(cache_file, "wb") as f:
             pickle.dump(expected_time, f)
 
-    return expected_time
+    return {task_id: expected_time[task_id] for task_id in problems}
 
 def check_correctness(
     completion_id: int,
@@ -257,12 +262,19 @@ def evaluate(
         gt_pass_rate = np.mean([1 if v is not None else 0 for k, v in expected_time.items() if k in problems])
         failed_tasks = [k for k, v in expected_time.items() if v is None and k in problems]
         
-        if os.path.isfile(result_path):
+        if os.path.isfile(result_path) and not check_gt_only:
             print(f"Load from previous results from {result_path}")
             with open(result_path, "r") as f:
                 results = json.load(f)
 
             results = compatible_eval_result(results)
+            missing = [task_id for task_id in problems if not results["eval"].get(task_id)]
+            if missing:
+                raise ValueError(
+                    f"Cached results in {result_path} are missing completions for "
+                    f"{len(missing)} requested task(s), including {missing[0]}. "
+                    "Move the cached file aside to rerun or select only evaluated tasks."
+                )
         else:
             if check_gt_only:
             
